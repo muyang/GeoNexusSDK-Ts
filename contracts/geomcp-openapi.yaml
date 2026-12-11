@@ -1,0 +1,541 @@
+openapi: 3.0.3
+info:
+  title: GeoMCP — Geospatial Interaction Protocol
+  description: |
+    GeoMCP 是 GeoNexus 的地理空间交互协议，基于 JSON-RPC 2.0，传输无关。
+    HTTP 传输绑定：POST /geomcp 分发所有 JSON-RPC 请求。
+    协议版本：1.0.0（冻结方法集，新增通过 geo.capabilities → methods 协商）。
+    契约 1.2.0（加法式）：geo.describe 支持 disclosure 披露层级；GeoCard 1.1 模块与 ISO 19115 对齐。
+    契约 1.1.0（加法式）：一致性类（core / recipe / model / pushdown / federation /
+    operations / contract-binding）经 geo.capabilities 的 conformance 清单声明；
+    每个类的一致性向量见 conformance/index.json。安全底线 C7：无写鉴权的节点
+    只接受本机的写请求（geo.execute / geo.invoke / 扩展方法 / GET /artifact）。
+  version: 1.2.0
+  contact:
+    name: GeoNexus Team
+
+servers:
+  - url: http://127.0.0.1:8787
+    description: GeoMCP 默认地址
+
+paths:
+  /geomcp:
+    post:
+      summary: JSON-RPC 2.0 分发端点
+      description: |
+        所有 GeoMCP 方法通过此端点分发，method 字段区分具体操作。
+        HTTP 200 表示有效的 JSON-RPC（包括大多数应用错误响应）。
+        格式错误的请求体返回 HTTP 400 + JSON-RPC Parse Error。
+        1.1.0：鉴权与配额错误无论在哪一层产生，HTTP 状态一致——
+        2011（缺凭据 / 远端写被 C7 拒绝）→ 401，缺 scope → 403，2010（配额）→ 429。
+        响应体始终是完整的 JSON-RPC 信封，客户端应读取 error.code 而不是只看状态码。
+        未知方法在任何鉴权判断之前返回 -32601（C3）。
+      operationId: dispatch
+      security:
+        - {}
+        - NodeApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonRpcRequest'
+            examples:
+              capabilities:
+                summary: 查询能力
+                value:
+                  jsonrpc: "2.0"
+                  id: "req-001"
+                  method: "geo.capabilities"
+                  params: {}
+              describe:
+                summary: 查询描述
+                value:
+                  jsonrpc: "2.0"
+                  id: "req-002"
+                  method: "geo.describe"
+                  params:
+                    geocards: ["sentinel-2-amazon"]
+                    skills: ["ndvi-analysis"]
+              execute:
+                summary: 执行技能
+                value:
+                  jsonrpc: "2.0"
+                  id: "req-003"
+                  method: "geo.execute"
+                  params:
+                    skill: "ndvi-analysis"
+                    geocards: ["sentinel-2-amazon"]
+                    spatial:
+                      bbox: [-73.9, -15.0, -44.0, 5.0]
+                      crs: "EPSG:4326"
+                      resolution: 10
+                    temporal:
+                      start: "2020-01-01"
+                      end: "2025-01-01"
+                    params:
+                      red: "/data/red.tif"
+                      nir: "/data/nir.tif"
+                    request_id: "task-001"
+              plan:
+                summary: 物化配方（recipe 类，只读）
+                value:
+                  jsonrpc: "2.0"
+                  id: "req-005"
+                  method: "geo.plan"
+                  params:
+                    recipe: "recipe://geonexus/sdg-15-3-1"
+                    run_id: "run-001"
+                    params:
+                      year: 2019
+              invoke:
+                summary: 调用模型卡（model 类）
+                value:
+                  jsonrpc: "2.0"
+                  id: "req-006"
+                  method: "geo.invoke"
+                  params:
+                    model: "toy-model"
+                    inputs:
+                      x: 1
+              health_rpc:
+                summary: 健康检查（JSON-RPC）
+                value:
+                  jsonrpc: "2.0"
+                  id: "req-004"
+                  method: "geo.health"
+                  params: {}
+      responses:
+        '200':
+          description: 有效的 JSON-RPC 响应（成功或应用错误）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '400':
+          description: 格式错误的请求体
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcError'
+        '401':
+          description: "写方法缺少有效凭据，或无写鉴权节点收到远端写请求（2011 / 历史的 -32602）"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '403':
+          description: "凭据有效但缺少所需 scope（2011，data.scope）"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '429':
+          description: "节点本地配额耗尽（2010）"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+
+  /health:
+    get:
+      summary: 健康检查（HTTP GET）
+      description: 纯 HTTP GET 健康检查，返回节点状态和子检查项。
+      operationId: health
+      responses:
+        '200':
+          description: 节点健康状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /capabilities:
+    get:
+      summary: 能力查询（HTTP GET）
+      description: 纯 HTTP GET，返回与 geo.capabilities 相同的内容。
+      operationId: capabilities
+      responses:
+        '200':
+          description: 节点能力
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CapabilitiesResponse'
+
+components:
+  securitySchemes:
+    NodeApiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        节点写凭据。发现类方法（geo.capabilities / geo.describe / geo.health /
+        geo.plan）不需要；写方法需要——无写鉴权的节点只接受本机调用方（C7）。
+
+  schemas:
+    # ── JSON-RPC 信封 ──
+
+    JsonRpcRequest:
+      type: object
+      required: [jsonrpc, method, id]
+      properties:
+        jsonrpc:
+          type: string
+          enum: ["2.0"]
+        id:
+          type: string
+          description: 请求 ID，响应中回显
+        method:
+          type: string
+          enum:
+            - geo.capabilities
+            - geo.describe
+            - geo.execute
+            - geo.health
+        params:
+          description: 方法参数，随 method 不同结构不同
+      discriminator:
+        propertyName: method
+
+    JsonRpcResponse:
+      type: object
+      required: [jsonrpc, id]
+      properties:
+        jsonrpc:
+          type: string
+          enum: ["2.0"]
+        id:
+          type: string
+        result:
+          description: 成功结果（与 error 互斥）
+        error:
+          $ref: '#/components/schemas/JsonRpcError'
+
+    JsonRpcError:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+          description: |
+            错误码：
+            -32700  Parse error
+            -32600  Invalid request
+            -32601  Method not found
+            -32602  Invalid params
+            -32603  Internal error
+            2000    Contract not satisfied
+            2001    Skill not found
+            2002    GeoCard not found
+            2003    Execution failed
+            2004    Invalid argument（如缺少必需的技能输入）
+            —— 以下为各一致性类所有（契约 1.1.0 起登记归属）——
+            2005    Recipe not found              (recipe)
+            2006    Recipe param invalid          (recipe)
+            2007    Contract binding rejected     (contract-binding)
+            2008    Pushdown unresolved           (pushdown)
+            2009    Federation unresolved         (federation)
+            2010    Quota exceeded                (operations)
+            2011    Authorization required        (operations；C7 远端写拒绝亦用此码)
+            2012    Idempotency conflict          (operations)
+            2013    Invocation pending            (operations)
+            分配规则：2000–2099 冻结，仅 core 可再分配；新的类按 100 一段自 2100 起分配；
+            2900–2999 留给第三方扩展。类未安装时使用该类的 error.data.reason
+            （如 recipe_registry_not_configured / pushdown_not_available）。
+        message:
+          type: string
+        data:
+          description: 附加错误数据（如 reasons、available skills 等）
+
+    # ── geo.capabilities ──
+
+    CapabilitiesResponse:
+      type: object
+      properties:
+        protocol:
+          type: string
+          example: "geomcp"
+        version:
+          type: string
+          example: "1.0.0"
+        node:
+          type: string
+          example: "execution-plane-01"
+        methods:
+          type: array
+          items:
+            type: string
+          example: ["geo.capabilities", "geo.describe", "geo.execute", "geo.health"]
+        tools:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolDescriptor'
+        resources:
+          type: array
+          items:
+            type: string
+        skills:
+          type: array
+          items:
+            $ref: '#/components/schemas/SkillDescriptor'
+        geocards:
+          type: array
+          items:
+            type: string
+        manifest_version:
+          type: string
+          example: "1.0"
+          description: "能力清单格式版本（契约 1.1.0 起）"
+        conformance:
+          type: array
+          items:
+            type: string
+          example: ["core/1.0", "recipe/1.0", "federation/1.0"]
+          description: "此刻真能服务的一致性类（name/MAJOR.MINOR）；只列已启用的"
+        conformance_classes:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/ConformanceClassEntry'
+          description: "所有已知一致性类（含未启用的），客户端据此区分「此节点不支持」与「不认识」"
+        security:
+          $ref: '#/components/schemas/SecurityPosture'
+
+    ConformanceClassEntry:
+      type: object
+      required: [version, tier, stability, enabled]
+      properties:
+        version:
+          type: string
+          example: "1.0"
+        tier:
+          type: string
+          enum: [core, profile, extension]
+        stability:
+          type: string
+          enum: [stable, provisional, experimental]
+        enabled:
+          type: boolean
+        methods:
+          type: array
+          items:
+            type: string
+        params:
+          type: array
+          items:
+            type: string
+          description: "此类给已有方法新增的请求字段（如 geo.execute 的 pushdown_spec）"
+        error_codes:
+          type: array
+          items:
+            type: integer
+
+    SecurityPosture:
+      type: object
+      required: [write_auth, remote_writes]
+      properties:
+        write_auth:
+          type: string
+          enum: [required, none]
+        remote_writes:
+          type: string
+          enum: [authenticated, loopback_only, open_insecure]
+          description: |
+            authenticated —— 写方法需要凭据；
+            loopback_only —— 无凭据，只接受本机写请求（C7 默认）；
+            open_insecure —— 运维显式覆盖（--insecure），任何能连上的人都能执行。
+
+    ToolDescriptor:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        input_schema:
+          type: object
+        output_schema:
+          type: object
+
+    SkillDescriptor:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        input_schema:
+          type: object
+        output_schema:
+          type: object
+        geocard_id:
+          type: string
+
+    # ── geo.describe ──
+
+    DescribeParams:
+      type: object
+      properties:
+        geocards:
+          type: array
+          items:
+            type: string
+          description: 要查询的 GeoCard ID 列表，省略表示全部
+        skills:
+          type: array
+          items:
+            type: string
+          description: 要查询的 Skill 名称列表，省略表示全部
+        disclosure:
+          type: string
+          enum: [L1, L2, L3]
+          description: "契约 1.2.0：GeoCard 披露层级——L1 发现、L2 调用、L3 全部已文档化内容（缺省）。系统管理（SYS）字段永不返回。"
+
+    DescribeResult:
+      type: object
+      properties:
+        geocards:
+          type: array
+          items:
+            type: object
+            description: GeoCard 完整字典
+        skills:
+          type: array
+          items:
+            type: object
+            description: Skill 完整字典
+
+    # ── geo.execute ──
+
+    ExecuteParams:
+      type: object
+      required: [skill]
+      properties:
+        skill:
+          type: string
+          description: 技能名称
+        geocards:
+          type: array
+          items:
+            type: string
+          description: 引用的 GeoCard ID 列表
+        spatial:
+          $ref: '#/components/schemas/SpatialContext'
+        temporal:
+          $ref: '#/components/schemas/TemporalContext'
+        params:
+          type: object
+          description: 技能参数
+        request_id:
+          type: string
+          description: "全链路追踪 ID（operations 类下同时是幂等键）"
+        pushdown_spec:
+          type: object
+          description: "pushdown 类：strategy = local | migrate | push | auto，可选 data_bytes、bandwidth_bps、remote_queue_s"
+        federated_sources:
+          type: array
+          items:
+            type: string
+          description: "federation 类：跨注册中心引用 <registry_url>#<card_id>"
+        contract_binding:
+          type: string
+          description: "contract-binding 类：GAAG 合约 ID，执行前必须通过合约门控"
+
+    SpatialContext:
+      type: object
+      required: [bbox]
+      properties:
+        bbox:
+          type: array
+          minItems: 4
+          maxItems: 6
+          items:
+            type: number
+          description: "[west, south, east, north] (2D) 或 3D 变体"
+        crs:
+          type: string
+          default: "EPSG:4326"
+          description: 坐标参考系
+        resolution:
+          type: number
+          description: 请求的空间分辨率（米）
+
+    TemporalContext:
+      type: object
+      properties:
+        start:
+          type: string
+          description: ISO 8601 开始时间
+        end:
+          type: string
+          description: ISO 8601 结束时间
+        interval:
+          type: string
+          description: 采样间隔，如 "P5D"
+
+    ExecuteResult:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: ["ok"]
+        skill:
+          type: string
+        outputs:
+          type: object
+          description: 技能输出，键值对
+        geocards:
+          type: array
+          items:
+            type: string
+        executed_by:
+          type: string
+          description: 执行节点名
+        request_id:
+          type: string
+
+    # ── geo.health ──
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: ["ok", "degraded", "down"]
+        node:
+          type: string
+        version:
+          type: string
+        protocol:
+          type: string
+        protocol_version:
+          type: string
+        time:
+          type: string
+          format: date-time
+        extensions:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              status:
+                type: string
+                enum: [loaded, unavailable]
+              class:
+                type: string
+              error:
+                type: string
+          description: "扩展加载结果（契约 1.1.0）；不可用的扩展会写明原因，从不静默消失"
+        checks:
+          type: object
+          properties:
+            registry:
+              type: string
+            oge_connectivity:
+              type: string
+            llm_connectivity:
+              type: string
+            skills_loaded:
+              type: integer
+            geocards_registered:
+              type: integer
